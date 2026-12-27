@@ -52,7 +52,7 @@ class Entry:
     
     key: Optional[Scalar]
     op: Optional[str]
-    value: Scalar | Block
+    value: "Scalar | Block"
     start: int
     end: int
     first: int  # index of the first token
@@ -68,23 +68,38 @@ class Block:
     def find(self, key: str) -> Optional[Entry]:
         """First entry with this (case-insensitive) key."""
         wanted = key.casefold()
-        return next((entry for entry in self.entries if entry.key is not None and entry.key.text.casefold() == wanted),
-            None, )
+        return next(
+            (
+                entry
+                for entry in self.entries
+                if entry.key is not None and entry.key.text.casefold() == wanted
+            ),
+            None,
+        )
     
     def scalar(self, *keys: str) -> Optional[str]:
         """Text of the first scalar-valued entry whose key is one of ``keys``."""
         wanted = {key.casefold() for key in keys}
-        return next((entry.value.text for entry in self.entries if
-                     (entry.key is not None and entry.key.text.casefold() in wanted and isinstance(entry.value,
-                         Scalar))), None, )
+        return next(
+            (
+                entry.value.text
+                for entry in self.entries
+                if (
+                    entry.key is not None
+                    and entry.key.text.casefold() in wanted
+                    and isinstance(entry.value, Scalar)
+                )
+            ),
+            None,
+        )
 
 
 @dataclass(slots=True)
 class ParsedFile:
     text: str
-    tokens: list[Token]
+    tokens: List[Token]
     root: Block
-    line_starts: list[int]
+    line_starts: List[int]
     
     def line_of(self, offset: int) -> int:
         return bisect_right(self.line_starts, offset)
@@ -98,11 +113,18 @@ class ParsedFile:
         return digest.hexdigest()
 
 
-_TOKEN = re.compile(
-    "|".join((r"(?P<space>\s+)", r"(?P<comment>#[^\n]*)", r'(?P<string>"(?:\\.|[^"\\\n])*")', r"(?P<open>\{)",
-              r"(?P<close>\})", r"(?P<op>>=|<=|!=|==|\?=|=|>|<)", r"(?P<meta>@\[[^\]\n]*\])",
-              r'(?P<word>[^\s{}=<>!?"#]+)',)))
-_SCALARS = frozenset({"word", "string", "meta"})
+_TOKEN = re.compile("|".join((
+        r"(?P<space>\s+)",
+        r"(?P<comment>#[^\n]*)",
+        r'(?P<string>"(?:\\[\s\S]|[^"\\])*")',
+        r"(?P<optional>\[\[!?[A-Za-z0-9_]+\])",
+        r"(?P<open>\{)",
+        r"(?P<close>\})",
+        r"(?P<op>>=|<=|!=|==|\?=|=|>|<)",
+        r"(?P<meta>@\[[^\]\n]*\])",
+        r'(?P<word>[^\s{}=<>!?"#]+)',
+)))
+_SCALARS = frozenset({"word", "string", "meta", "optional"})
 
 
 def _error(text: str, offset: int, message: str, path: Optional[Path]) -> ParseError:
@@ -115,8 +137,8 @@ def unquote(text: str) -> str:
     return re.sub(r'\\(["\\])', r"\1", text[1:-1])
 
 
-def lex(text: str, path: Optional[Path] = None) -> list[Token]:
-    tokens: list[Token] = []
+def lex(text: str, path: Optional[Path] = None) -> List[Token]:
+    tokens: List[Token] = []
     position, length, match = 0, len(text), _TOKEN.match
     while position < length:
         found = match(text, position)
@@ -125,7 +147,7 @@ def lex(text: str, path: Optional[Path] = None) -> list[Token]:
                 raise _error(text, position, "unterminated quoted string", path)
             raise _error(text, position, f"unexpected character {text[position]!r}", path)
         kind = found.lastgroup
-        if kind and kind not in ("space", "comment"):
+        if kind is not None and kind not in ("space", "comment"):
             tokens.append(Token(kind, found.group(), position, found.end()))
         position = found.end()
     return tokens
@@ -136,145 +158,49 @@ def _scalar(token: Token) -> Scalar:
     return Scalar(unquote(token.text) if quoted else token.text, quoted, token.start, token.end)
 
 
-def _line_starts(text: str) -> list[int]:
-    """Return the source offset of the first character on each line."""
-    return [0, *(match.end() for match in re.finditer("\n", text))]
-
-
-def _append_entry(
-        block: Block,
-        key: Optional[Scalar],
-        operator: Optional[str],
-        value: Scalar | Block,
-        first: int,
-        last: int,
-) -> None:
-    """Append an entry using the source range covered by its value."""
-    end = value.end
-    start = key.start if key is not None else value.start
-    block.entries.append(Entry(key, operator, value, start, end, first, last))
-
-
-def _close_block(
-        text: str,
-        path: Optional[Path],
-        tokens: List[Token],
-        stack: List[Tuple[Block, Optional[Scalar], Optional[str], int, int]],
-        current: Block,
-        index: int,
-) -> Block:
-    """Close the current block and attach it to its parent."""
-    token = tokens[index]
-    if not stack:
-        raise _error(text, token.start, "unmatched closing brace", path)
-    
-    parent, key, operator, first, start = stack.pop()
-    current.end = token.end
-    parent.entries.append(
-        Entry(key, operator, current, start, token.end, first, index)
-    )
-    return parent
-
-
 def parse(text: str, path: Optional[Path] = None) -> ParsedFile:
-    """Parse ``text`` completely or raise :class:`ParseError`.
-
-    Parsing is iterative so nesting depth is limited by available memory rather
-    than Python's recursion limit. The input is either parsed completely or an
-    error is raised; no partial tree is returned.
-    """
+    """Parse ``text`` completely or raise :class:`ParseError`."""
     if text.startswith("\ufeff"):
         text = text[1:]
-    
     tokens = lex(text, path)
-    root = Block([], 0, len(text))
-    current = root
-    
-    # parent, key, operator, first-token index, opening offset
-    stack: List[Tuple[Block, Optional[Scalar], Optional[str], int, int]] = []
-    index = 0
-    
-    while index < len(tokens):
+    root = current = Block([], 0, len(text))
+    stack: List[Tuple[Block, Optional[Scalar], Optional[str], int, int, Token]] = []
+    index, count = 0, len(tokens)
+    while index < count:
         token = tokens[index]
-        
         if token.kind == "close":
-            current = _close_block(text, path, tokens, stack, current, index)
-            index += 1
-            continue
-        
-        if token.kind == "open":
-            stack.append((current, None, None, index, token.start))
-            current = Block([], token.start, token.end)
-            index += 1
-            continue
-        
-        if token.kind not in _SCALARS:
+            if not stack:
+                raise _error(text, token.start, "unmatched closing brace", path)
+            parent, key, op, first, start, _ = stack.pop()
+            current.end = token.end
+            parent.entries.append(Entry(key, op, current, start, token.end, first, index))
+            current, index = parent, index + 1
+        elif token.kind == "open":
+            stack.append((current, None, None, index, token.start, token))
+            current, index = Block([], token.start, token.end), index + 1
+        elif token.kind in _SCALARS:
+            following = tokens[index + 1] if index + 1 < count else None
+            if following is not None and following.kind == "op":
+                if index + 2 >= count:
+                    raise _error(text, following.start, "missing value after operator", path)
+                value = tokens[index + 2]
+                if value.kind == "open":
+                    stack.append((current, _scalar(token), following.text, index,
+                                  token.start, value))
+                    current, index = Block([], value.start, value.end), index + 3
+                elif value.kind in _SCALARS:
+                    current.entries.append(Entry(_scalar(token), following.text, _scalar(value),
+                        token.start, value.end, index, index + 2))
+                    index += 3
+                else:
+                    raise _error(text, value.start, "expected a value after the operator", path)
+            else:
+                current.entries.append(Entry(None, None, _scalar(token), token.start,
+                    token.end, index, index))
+                index += 1
+        else:
             raise _error(text, token.start, f"unexpected {token.text!r}", path)
-        
-        key_token = token
-        operator_index = index + 1
-        has_operator = (
-            operator_index < len(tokens)
-            and tokens[operator_index].kind == "op"
-        )
-        
-        if not has_operator:
-            _append_entry(
-                current,
-                None,
-                None,
-                _scalar(key_token),
-                index,
-                index,
-            )
-            index += 1
-            continue
-        
-        operator_token = tokens[operator_index]
-        value_index = operator_index + 1
-        
-        if value_index >= len(tokens):
-            raise _error(
-                text,
-                operator_token.start,
-                "missing value after operator",
-                path,
-            )
-        
-        value_token = tokens[value_index]
-        key = _scalar(key_token)
-        
-        if value_token.kind == "open":
-            stack.append((
-                    current,
-                    key,
-                    operator_token.text,
-                    index,
-                    key_token.start,
-            ))
-            current = Block([], value_token.start, value_token.end)
-            index = value_index + 1
-            continue
-        
-        if value_token.kind not in _SCALARS:
-            raise _error(
-                text,
-                value_token.start,
-                "expected a value after the operator",
-                path,
-            )
-        
-        _append_entry(
-            current,
-            key,
-            operator_token.text,
-            _scalar(value_token),
-            index,
-            value_index,
-        )
-        index = value_index + 1
-    
     if stack:
-        raise _error(text, stack[-1][4], "unclosed block", path)
-    
-    return ParsedFile(text, tokens, root, _line_starts(text))
+        raise _error(text, stack[-1][5].start, "unclosed block", path)
+    line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
+    return ParsedFile(text, tokens, root, line_starts)

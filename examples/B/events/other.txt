@@ -1,0 +1,2 @@
+namespace=demo
+country_event={id=demo.2 title="B_cross" option={name=OK}}

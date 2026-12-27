@@ -1,6 +1,9 @@
 """Read mod descriptors and enumerate payload files without modifying any source."""
 
+from __future__ import annotations
+
 import contextlib
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
 from typing import List, Tuple
@@ -11,15 +14,13 @@ from .model import Mod, SourceFile
 
 class BuildError(ValueError):
     """A problem that prevents analysis (bad input), as opposed to a mod conflict."""
-
-
 SKIP_DIRS = frozenset({".git", ".hg", ".svn", ".cwtools", ".idea", ".vscode", ".vs",
                        "__pycache__", ".pytest_cache", ".venv", "node_modules", "__macosx"})
 SKIP_FILES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 METADATA_FILES = frozenset({"descriptor.mod", "thumbnail.png"})  # replaced by generated metadata
 
 
-def decode(data: bytes) -> tuple[str, str]:
+def decode(data: bytes) -> Tuple[str, str]:
     """Decode script/localisation bytes; the original bytes are what gets copied."""
     if data.startswith(b"\xef\xbb\xbf"):
         return data.decode("utf-8-sig"), "utf-8-sig"
@@ -34,9 +35,10 @@ def quote(text: str) -> str:
 
 
 def safe_relative(value: str) -> str:
-    value = value.replace("\\", "/").strip().strip("/")
+    value = value.replace("\\", "/").strip()
     path = PurePosixPath(value)
-    if not value or ":" in value or any(part in (".", "..") for part in path.parts):
+    if (not value or path.is_absolute() or ":" in value or "//" in value
+            or any(part in (".", "..") for part in value.split("/"))):
         raise BuildError(f"Unsafe relative path: {value!r}")
     return path.as_posix()
 
@@ -46,31 +48,31 @@ def load_mod(source: Path, order: int) -> Mod:
     source = source.resolve()
     descriptor = source if source.is_file() else source / "descriptor.mod"
     try:
-        block: Block = (parse(decode(descriptor.read_bytes())[0], descriptor).root
-                        if descriptor.is_file() else Block([], 0, 0))
+        block = (parse(decode(descriptor.read_bytes())[0], descriptor).root
+                 if descriptor.is_file() else Block([], 0, 0))
     except ParseError as exc:
         raise BuildError(str(exc)) from exc
+    if block.scalar("archive"):
+        raise BuildError(f"{descriptor}: unpack archive mods before merging")
     root = source
     if source.is_file():
-        root = _resolve_launcher_path(block, descriptor)
+        root = _resolve_mod_path(block, descriptor)
     if not root.is_dir():
         raise BuildError(f"Not a mod directory: {root}")
-    replace_paths: List[str] = []
-    dependencies: List[str] = []
-    tags: List[str] = []
+    replace_paths, dependencies, tags = [], [], []
     for entry in block.entries:
         key = entry.key.text.casefold() if entry.key else ""
         if key == "replace_path" and isinstance(entry.value, Scalar):
             replace_paths.append(safe_relative(entry.value.text))
         elif isinstance(entry.value, Block) and key in ("dependencies", "tags"):
-            names: List[str] = [e.value.text for e in entry.value.entries
-                                if isinstance(e.value, Scalar) and e.key is None]
+            names = [e.value.text for e in entry.value.entries
+                     if e.key is None and isinstance(e.value, Scalar)]
             (dependencies if key == "dependencies" else tags).extend(names)
     return Mod(order, block.scalar("name") or root.name, root, tuple(replace_paths),
         tuple(dependencies), tuple(tags))
 
 
-def _resolve_launcher_path(block: Block, descriptor: Path) -> Path:
+def _resolve_mod_path(block, descriptor):
     target = block.scalar("path")
     if block.scalar("archive") or target is None:
         raise BuildError(f"{descriptor}: needs a directory path=; unpack archive mods first")
@@ -110,3 +112,11 @@ def scan(mod: Mod) -> Tuple[List[SourceFile], List[str]]:
             files.append(SourceFile(safe_relative(relative.as_posix()), path, mod,
                 path.stat().st_size))
     return files, ignored
+
+
+def file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()

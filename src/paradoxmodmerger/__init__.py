@@ -1,3 +1,2 @@
-"""EU4 mod unifier: combine mods that do not conflict into one mod."""
-
-__version__ = "0.1.0"
+"""EU4-first, source-preserving definition-priority mod merger."""
+__version__ = "0.2.0"

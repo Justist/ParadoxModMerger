@@ -1,400 +1,231 @@
-"""Decide whether a set of mods can be unified without any ordering decisions.
+"""Layer sources, extract definitions, resolve identities, then ask the renderer to emit.
 
-A set is *non-conflicting* when no two mods contribute different content to the same
-identity.  The identities compared are deliberately conservative (see ``Plan.report``).
-Anything that would require choosing a winner is reported as an error, never resolved.
+This orchestrator does not decide how two definition bodies should be combined.
+The profile registry determines identity; DefinitionPolicy determines precedence.
 """
-import filecmp
+from __future__ import annotations
+
 import hashlib
 import re
 from collections import defaultdict
-from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from .cwparse import Block, Entry, parse, ParsedFile, ParseError, Scalar
-from .model import Config, Issue, Mod, Occurrence, Plan, SourceFile
-from .sources import BuildError, decode, scan
+from .cwparse import ParseError
+from .model import Artifact, Config, Decision, Identity, Issue, Mod, Plan, SourceFile
+from .policy import BatchPolicy, DefinitionPolicy, PriorityPolicy, ResolutionContext, Selection
+from .profiles import category, Definition, Document, mission_children, parse_document, Unsupported
+from .render import Edit, emit_documents
+from .sources import BuildError, decode, file_digest, scan
 
-SCRIPT_FOLDERS = ("events/", "decisions/", "missions/", "common/")
-# Files here are merged by the engine in load order, so two mods always interact.
-ORDER_SENSITIVE = ("common/defines/",)
-DECISION_WRAPPERS = frozenset({"country_decisions", "province_decisions"})
-REPEATED_KEY_NAMES = ("name", "id")
-
-_HISTORY_PROVINCE = re.compile(r"^history/provinces/(\d+)[^/]*$")
-_HISTORY_COUNTRY = re.compile(r"^history/countries/([^/]{3})[^/]*$")
-_LOC_HEADER = re.compile(r"^\s*(l_[a-z_]+)\s*:", re.IGNORECASE)
-_LOC_ENTRY = re.compile(r'^\s*([^\s:#"]+):\d*\s+"(.*)"\s*(?:#.*)?$')
-
-Found = Iterator[Tuple[str, str, Entry]]
-BlockEntry = Tuple[Scalar, Block, Entry]
+HISTORY = re.compile(r'^history/(provinces|countries)/(\d+|[A-Za-z]{3})(?:[^A-Za-z0-9/].*|\.txt)$')
 
 
-def _blocks(block: Block) -> Iterator[BlockEntry]:
-    for entry in block.entries:
-        if entry.key is not None and isinstance(entry.value, Block):
-            yield entry.key, entry.value, entry
+def analyze(config: Config, mods: Sequence[Mod], policy: Optional[DefinitionPolicy] = None) -> Plan:
+    plan = Plan(config, tuple(mods))
+    candidates = _collect(plan)
+    documents: Dict[str, List[Document]] = {}
+    opaque: Dict[str, List[SourceFile]] = {}
+    digests_by_source: Dict[str, str] = {}
+    for key, files in sorted(candidates.items()):
+        docs: List[Document] = []
+        digests = set()
+        if len(files) > 1:
+            for source_file in files:
+                value = file_digest(source_file.path)
+                digests_by_source[str(source_file.path)] = value
+                digests.add(value)
+        effective = [files[-1]] if len(digests) == 1 else files
+        if len(files) > 1 and len(digests) == 1:
+            plan.identical[key] = tuple(files)
+        if category(key):
+            for source_effect in effective:
+                try:
+                    raw = source_effect.path.read_bytes()
+                    text, encoding = decode(raw)
+                    doc = parse_document(source_effect, text, encoding)
+                    doc.digest = hashlib.sha256(raw).hexdigest()
+                    docs.append(doc)
+                except (ParseError, Unsupported) as exc:
+                    if config.strict_parse:
+                        raise BuildError(f"{source_effect.location()}: {exc}") from exc
+                    plan.issues.append(Issue("warning", "file-fallback",
+                        f"Cannot safely definition-merge {files[-1].relative}: {exc}; use whole-file priority.",
+                        tuple(f.location() for f in files)))
+                    docs = []
+        if docs:
+            documents[key] = docs
+        else:
+            opaque[key] = files
+        if len(files) > 1 and (len(digests) > 1 and config.mode == "check"):
+            plan.issues.append(Issue("error", "file-conflict", f"Different versions of {files[-1].relative}",
+                tuple(f.location() for f in files)))
+    groups: Dict[Identity, List[Definition]] = defaultdict(list)
+    for docs in documents.values():
+        for doc in docs:
+            for definition in doc.definitions:
+                identity = _identity(plan, definition.identity)
+                groups[identity].append(definition)
+                plan.indexed_definitions += 1
+    resolver = policy or PriorityPolicy()
+    if isinstance(resolver, BatchPolicy):
+        resolver.prepare(ResolutionContext(config,
+            MappingProxyType({identity: tuple(options) for identity, options in groups.items()}),
+            tuple(doc for docs in documents.values() for doc in docs)))
+    selections: Dict[Definition, Selection] = {}
+    for identity, options in groups.items():
+        selected = resolver.resolve(identity, options)
+        if selected.winner not in options:
+            raise BuildError(f"Policy returned an unrelated definition for {identity}")
+        selections[selected.winner] = selected
+        _audit(plan, identity, selected)
+        if len(options) > 1:
+            _record(plan, identity, selected, options)
+    nested = _missions(plan, selections, resolver)
+    emit_documents(plan, documents, selections, nested, set(candidates))
+    _opaque(plan, opaque, digests_by_source)
+    for artifact in plan.files.values():
+        if artifact.data is None or category(artifact.relative.casefold()) is None:
+            continue
+        text, encoding = decode(artifact.data)
+        origin = artifact.sources[-1]
+        virtual = SourceFile(artifact.relative, origin.path, origin.mod, len(artifact.data))
+        try:
+            parse_document(virtual, text, encoding)
+        except (ParseError, Unsupported) as exc:
+            raise BuildError(f"Invalid generated structure in {artifact.relative}: {exc}") from exc
+    plan.issues.sort(key=lambda i: (i.severity != "error", i.code, i.message))
+    return plan
 
 
-def _events(parsed: ParsedFile) -> Found:
-    for key, block, entry in _blocks(parsed.root):
-        if key.text.casefold() != "namespace":
-            identifier = block.scalar("id")
-            if identifier is not None:
-                yield "event", identifier, entry
+def _identity(plan: Plan, identity: Identity) -> Identity:
+    return Identity(identity.kind, identity.name.casefold() if plan.config.ignore_id_case else identity.name)
 
 
-def _decisions(parsed: ParsedFile) -> Found:
-    for wrapper_key, wrapper_block, _ in _blocks(parsed.root):
-        if wrapper_key.text.casefold() in DECISION_WRAPPERS:
-            for entry_key, _, entry in _blocks(wrapper_block):
-                yield "decision", entry_key.text, entry
+def _audit(plan: Plan, identity: Identity, selection: Selection) -> None:
+    winner = selection.winner
+    plan.resolved_definitions.append({
+            "kind"        : identity.kind,
+            "id"          : identity.name,
+            "mod"         : winner.source.mod.name,
+            "mod_order"   : winner.source.mod.order,
+            "source_path" : str(winner.source.path),
+            "file"        : winner.source.relative,
+            "line"        : winner.line,
+            "rule"        : selection.rule,
+            "fingerprint" : winner.fingerprint,
+            "contributors": [definition.location for definition in selection.contributors]})
 
 
-def _missions(parsed: ParsedFile) -> Found:
-    for series_key, series_block, series in _blocks(parsed.root):
-        yield "mission_series", series_key.text, series
-        for entry_key, entry_block, entry in _blocks(series_block):
-            if entry_block.find("position") is not None:
-                yield "mission", entry_key.text, entry
+def _record(plan: Plan, identity: Identity, selected: Selection, options: Sequence[Definition]) -> None:
+    winner = selected.winner
+    discarded = tuple(d.location for d in options if d is not winner)
+    plan.decisions.append(Decision(identity.kind, identity.name, selected.rule, winner.location, discarded))
+    if len({d.source.mod.order for d in options}) < len(options):
+        plan.issues.append(Issue("warning", "duplicate-within-mod",
+            f"Repeated {identity.kind} {identity.name!r}; same-mod ties use filename then source order.",
+            tuple(d.location for d in options)))
+    if plan.config.mode == "check" and len({d.fingerprint for d in options}) > 1:
+        plan.issues.append(Issue("error", "definition-conflict",
+            f"{identity.kind} {identity.name!r} has conflicting definitions", tuple(d.location for d in options)))
 
 
-def _common(key: str, parsed: ParsedFile) -> Found:
-    parts = key.split("/")
-    if len(parts) < 3:  # e.g. common/technology.txt: path identity only
-        return
-    entries = [e for e in parsed.root.entries
-               if e.key is not None and not e.key.text.startswith("@")]
-    repeated = {k for k, n in _count(e.key.text.casefold() for e in entries).items() if n > 1}
-    for entry in entries:
-        name = entry.key.text
-        if name.casefold() in repeated:
-            # A key reused for many objects (name/id inside) is identified by that inner value.
-            inner = (entry.value.scalar(*REPEATED_KEY_NAMES)
-                     if isinstance(entry.value, Block) else None)
-            if inner is None:
-                continue
-            name = f"{name}:{inner}"
-        yield f"common/{parts[1]}", name, entry
-
-
-def _interface(key: str, parsed: ParsedFile) -> Found:
-    kind = "sprite" if key.endswith(".gfx") else "gui_window"
-    for _, wrapper_block, _ in _blocks(parsed.root):
-        for _, entry_block, entry in _blocks(wrapper_block):
-            if name := entry_block.scalar("name"):
-                yield kind, name, entry
-
-
-def _count(items) -> dict:
-    counts: dict = defaultdict(int)
-    for item in items:
-        counts[item] += 1
-    return counts
-
-
-def _script_handler(key: str) -> Optional[Callable[[ParsedFile], Found]]:
-    if key.startswith("events/"):
-        return _events
-    if key.startswith("decisions/"):
-        return _decisions
-    if key.startswith("missions/"):
-        return _missions
-    if key.startswith("common/"):
-        return lambda parsed: _common(key, parsed)
-    return None
-
-
-def _path_identity(key: str) -> Optional[tuple[str, str]]:
-    """Files whose *name* selects what they define, so different names can still collide."""
-    if match := _HISTORY_PROVINCE.match(key):
-        return "history_province", match[1]
-    if match := _HISTORY_COUNTRY.match(key):
-        return "history_country", match[1]
-    return None
-
-
-def _localisation(file: SourceFile, text: str) -> list[Occurrence]:
-    found, language = [], None
-    for number, line in enumerate(text.splitlines(), 1):
-        if header := _LOC_HEADER.match(line):
-            language = header[1].casefold()
-        elif language and (entry := _LOC_ENTRY.match(line)):
-            digest = hashlib.blake2b(entry[2].encode("utf-8", "surrogatepass"), digest_size=10)
-            found.append(Occurrence(f"localisation:{language}", entry[1], file, number,
-                digest.hexdigest()))
-    return found
-
-
-def _where(file: SourceFile, line: int = 0) -> str:
-    return f"{file.mod.name}: {file.relative}" + (f":{line}" if line else "")
-
-
-def occurrences(file: SourceFile, strict: bool, issues: List[Issue]) -> List[Occurrence]:
-    key = file.key
-    found: List[Occurrence] = []
-    if identity := _path_identity(key):
-        found.append(Occurrence(identity[0], identity[1], file, 0, None))
-    is_loc = key.startswith("localisation/") and key.endswith(".yml")
-    is_script = key.endswith(".txt") and key.startswith(SCRIPT_FOLDERS)
-    is_ui = key.startswith("interface/") and key.endswith((".gfx", ".gui"))
-    if not (is_loc or is_script or is_ui):
-        return found
-    text = decode(file.path.read_bytes())[0]
-    try:
-        if is_loc:
-            return found + _localisation(file, text)
-        parsed = parse(text, file.path)
-        handler = (lambda p: _interface(key, p)) if is_ui else _script_handler(key)
-        if handler is None:
-            return found
-        found.extend(
-            Occurrence(
-                kind,
-                name,
-                file,
-                parsed.line_of(entry.start),
-                parsed.fingerprint(entry),
-            )
-            for kind, name, entry in handler(parsed)
-        )
-    except ParseError as exc:
-        if strict:
-            raise BuildError(str(exc)) from exc
-        issues.append(Issue("warning", "parse-skipped",
-            f"{file.relative} will be copied but its definitions were not "
-            f"checked: {exc.message} (line {exc.line})", (_where(file),)))
-        return [o for o in found if o.line == 0]
-    return found
-
-
-def _collect_candidates(
-        mods: Sequence[Mod],
-        plan: Plan,
-) -> Dict[str, List[SourceFile]]:
+def _collect(plan: Plan) -> Dict[str, List[SourceFile]]:
     candidates: Dict[str, List[SourceFile]] = defaultdict(list)
-    
-    for mod in mods:
+    masks: Dict[str, str] = {}
+    names = {m.name: m for m in plan.mods}
+    for mod in plan.mods:
+        for dependency in mod.dependencies:
+            if dependency not in names or names[dependency].order >= mod.order:
+                plan.issues.append(Issue("warning", "dependency-order",
+                    f"{mod.name}: dependency {dependency!r} is missing or not lower priority; input order is "
+                    f"retained."))
+        for mask in mod.replace_paths:
+            normalized = mask.casefold()
+            masks[normalized] = mask
+            for key in list(candidates):
+                if key == normalized or key.startswith(f"{normalized}/"):
+                    removed = candidates.pop(key)
+                    plan.decisions.append(Decision("replace_path", key, "suppress-earlier-layer",
+                        mod.name, tuple(f.location() for f in removed)))
+                    if plan.config.mode == "check":
+                        plan.issues.append(Issue("error", "replace-path", f"{mod.name} suppresses {key}"))
         files, ignored = scan(mod)
         if ignored:
-            plan.issues.append(Issue(
-                "warning",
-                "ignored-root-files",
-                f"{mod.name}: ignored {len(ignored)} root-level file(s): "
-                + ", ".join(ignored[:5]),
-            ))
-        
-        seen: set[str] = set()
-        for file in files:
-            if file.key in seen:
-                plan.issues.append(Issue(
-                    "warning",
-                    "case-duplicate",
-                    f"{mod.name}: ignored {file.relative}; "
-                    "another file differs only by letter case",
-                    (_where(file),),
-                ))
-                continue
-            
-            seen.add(file.key)
-            candidates[file.key].append(file)
-    
+            plan.issues.append(Issue("warning", "ignored-root-files", f"{mod.name}: ignored {', '.join(ignored)}"))
+        seen: Dict[str, SourceFile] = {}
+        for source in files:
+            if source.key in seen:
+                raise BuildError(f"Case-only path collision inside {mod.name}: {source.relative}")
+            seen[source.key] = source
+            candidates[source.key].append(source)
+    # Preserve vanilla suppression, even when the suppressing mod contributed no files.
+    plan.replace_paths = tuple(
+        value
+        for key, value in sorted(masks.items())
+        if not any(
+            key.startswith(f"{parent}/") for parent in masks if parent != key
+        )
+    )
     return dict(candidates)
 
 
-def _classify_files(
-        candidates: Dict[str, List[SourceFile]],
-        plan: Plan,
-) -> Dict[str, List[SourceFile]]:
-    contested: Dict[str, List[SourceFile]] = {}
-    
-    for key, files in candidates.items():
-        plan.files[key] = files[-1]
-        first = files[0]
-        
-        if len(files) == 1:
-            continue
-        
-        identical = all(
-            file.size == first.size
-            and filecmp.cmp(first.path, file.path, shallow=False)
-            for file in files[1:]
-        )
-        if identical:
-            plan.identical[key] = tuple(files)
+def _missions(plan: Plan, selections: Dict[Definition, Selection],
+        resolver: DefinitionPolicy) -> Dict[Definition, List[Edit]]:
+    children: Dict[Identity, List[Tuple[Definition, Definition]]] = defaultdict(list)
+    for parent in selections:
+        for entry in mission_children(parent):
+            assert entry.key is not None and parent.document.parsed is not None
+            child = Definition(parent.document, Identity("mission", entry.key.text), "",
+                entry.start, entry.end, parent.document.parsed.line_of(entry.start),
+                parent.document.parsed.fingerprint(entry), entry)
+            children[_identity(plan, child.identity)].append((parent, child))
+            plan.indexed_definitions += 1
+    edits: Dict[Definition, List[Edit]] = defaultdict(list)
+    for identity, members in children.items():
+        options = [child for _, child in members]
+        selection = resolver.resolve(identity, options)
+        if selection.winner not in options:
+            raise BuildError(f"Policy returned an unrelated mission for {identity}")
+        _audit(plan, identity, selection)
+        if len(options) > 1:
+            _record(plan, identity, selection, options)
+        for parent, child in members:
+            if child is not selection.winner:
+                edits[parent].append((child.start, child.end, ""))
+    return dict(edits)
+
+
+def _opaque(plan: Plan, groups: Dict[str, List[SourceFile]], digests: Dict[str, str]) -> None:
+    # History files identify an entity through their filenames: never concatenate their date/effect sequences.
+    history: Dict[Tuple[str, str], List[SourceFile]] = defaultdict(list)
+    others: Dict[str, List[SourceFile]] = {}
+    for key, files in groups.items():
+        if match := HISTORY.match(key):
+            history[(match[1], match[2].lstrip("0") or "0")].extend(files)
         else:
-            contested[key] = files
-    
-    return contested
-
-
-def _index_definitions(
-        candidates: Dict[str, List[SourceFile]],
-        contested: Dict[str, List[SourceFile]],
-        plan: Plan,
-) -> Dict[Tuple[str, str], List[Occurrence]]:
-    groups: Dict[Tuple[str, str], List[Occurrence]] = defaultdict(list)
-    
-    for key in sorted(candidates):
-        files = contested.get(key) or [plan.files[key]]
-        for file in files:
-            found = occurrences(file, plan.config.strict_parse, plan.issues)
-            for occurrence in found:
-                identity = occurrence.kind, occurrence.name.casefold()
-                groups[identity].append(occurrence)
-            
-            plan.indexed_definitions += len(found)
-    
-    return groups
-
-
-def _report_definition_conflicts(
-        groups: Dict[Tuple[str, str], List[Occurrence]],
-        plan: Plan,
-) -> Dict[str, List[str]]:
-    shared: Dict[str, List[str]] = defaultdict(list)
-    
-    for (kind, _), found in sorted(groups.items()):
-        mod_orders = {occurrence.file.mod.order for occurrence in found}
-        if len(mod_orders) < 2:
-            continue
-        
-        label = f"{kind} '{found[0].name}'"
-        paths = {occurrence.file.key for occurrence in found}
-        
-        if len(paths) == 1:
-            shared[next(iter(paths))].append(label)
-            continue
-        
-        locations = tuple(
-            _where(occurrence.file, occurrence.line)
-            for occurrence in found
-        )
-        fingerprints = {occurrence.fingerprint for occurrence in found}
-        
-        if None not in fingerprints and len(fingerprints) == 1:
-            plan.issues.append(Issue(
-                "warning",
-                "duplicate-definition",
-                f"identical {label} appears in several files",
-                locations,
-            ))
-            continue
-        
-        if kind.startswith("localisation"):
-            code = "localisation-conflict"
-        elif kind.startswith("history"):
-            code = "identity-conflict"
-        else:
-            code = "definition-conflict"
-        
-        plan.issues.append(Issue(
-            "error",
-            code,
-            f"{label} is provided by {len(mod_orders)} mods in different files",
-            locations,
-        ))
-    
-    return dict(shared)
-
-
-def _report_file_conflicts(
-        contested: Dict[str, List[SourceFile]],
-        shared: Dict[str, List[str]],
-        plan: Plan,
-) -> None:
-    for key, files in sorted(contested.items()):
-        case_suffix = (
-                " (paths differ only by letter case)"
-                if len({file.relative for file in files}) > 1
-                else ""
-        )
-        shared_suffix = ""
-        if key in shared:
-            shared_suffix = (
-                    f"; {len(shared[key])} definition(s) occur in more than one version, "
-                    f"e.g. {', '.join(shared[key][:4])}"
-            )
-        
-        plan.issues.append(Issue(
-            "error",
-            "file-conflict",
-            f"{files[-1].relative} has different content in {len(files)} mods"
-            f"{case_suffix}{shared_suffix}",
-            tuple(_where(file) for file in files),
-        ))
-
-
-def _report_replace_path_conflicts(
-        candidates: Dict[str, List[SourceFile]],
-        mods: Sequence[Mod],
-        plan: Plan,
-) -> None:
-    replace_paths: Dict[str, str] = {}
-    
-    for mod in mods:
-        for path in mod.replace_paths:
-            normalized = path.casefold()
-            replace_paths.setdefault(normalized, path)
-            
-            hits = [
-                    file
-                    for key, files in candidates.items()
-                    if key == normalized or key.startswith(f"{normalized}/")
-                    for file in files
-                    if file.mod is not mod
-            ]
-            if not hits:
-                continue
-            
-            other_mods = {file.mod.order for file in hits}
-            plan.issues.append(Issue(
-                "error",
-                "replace-path",
-                f"{mod.name} replaces '{path}', but {len(other_mods)} other "
-                "mod(s) also provide files there",
-                tuple(_where(file) for file in hits[:8]),
-            ))
-    
-    plan.replace_paths = tuple(replace_paths.values())
-
-
-def _report_order_sensitive_conflicts(
-        candidates: Dict[str, List[SourceFile]],
-        plan: Plan,
-) -> None:
-    for prefix in ORDER_SENSITIVE:
-        providers = {
-                file.mod.order: file
-                for key, files in candidates.items()
-                if key.startswith(prefix)
-                for file in files
-        }
-        if len(providers) <= 1:
-            continue
-        
-        plan.issues.append(Issue(
-            "error",
-            "order-sensitive",
-            f"{len(providers)} mods provide files below {prefix}; "
-            "the engine combines them in load order",
-            tuple(_where(file) for file in providers.values()),
-        ))
-
-
-def analyze(config: Config, mods: Sequence[Mod]) -> Plan:
-    plan = Plan(config, tuple(mods))
-    candidates = _collect_candidates(mods, plan)
-    contested = _classify_files(candidates, plan)
-    groups = _index_definitions(candidates, contested, plan)
-    
-    shared = _report_definition_conflicts(groups, plan)
-    _report_file_conflicts(contested, shared, plan)
-    _report_replace_path_conflicts(candidates, mods, plan)
-    _report_order_sensitive_conflicts(candidates, plan)
-    
-    plan.issues.sort(key=lambda issue: (
-            issue.severity != "error",
-            issue.code,
-            issue.message,
-    ))
-    return plan
+            others[key] = files
+    for identity, files in history.items():
+        winner = max(files, key=lambda f: (f.mod.order, f.key))
+        others[winner.key] = files
+        if len({f.key for f in files}) > 1:
+            if plan.config.mode == "check":
+                plan.issues.append(Issue("error", "identity-conflict", f"Multiple history paths for {identity}"))
+            plan.issues.append(Issue("warning", "history-alias",
+                f"History entity {identity} uses different filenames; selected {winner.relative}. Vanilla aliases are "
+                f"not inspected."))
+    for key, files in sorted(others.items()):
+        winner = max(files, key=lambda f: (f.mod.order, f.key))
+        plan.files[key] = Artifact(winner.relative, (winner,),
+            digests.get(str(winner.path)) or file_digest(winner.path))
+        if len(files) > 1:
+            plan.decisions.append(Decision("file", winner.relative, "whole-file-priority",
+                winner.location(), tuple(f.location() for f in files if f is not winner)))
+        if category(key) is None and winner.path.suffix.casefold() in {".txt", ".gui", ".gfx", ".lua"}:
+            plan.issues.append(Issue("warning", "unregistered-format",
+                f"{winner.relative}: whole-file handling; no field or definition merging."))
+    defines = [a for key, a in plan.files.items() if key.startswith("common/defines/")]
+    if len({a.sources[0].mod.order for a in defines}) > 1:
+        plan.issues.append(Issue("error" if plan.config.mode == "check" else "warning", "lua-file-order",
+            "Defines in different files retain their filenames; Lua execution order is not rewritten or semantically "
+            "resolved."))

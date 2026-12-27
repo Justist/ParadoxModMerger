@@ -1,0 +1,2 @@
+@reward=10
+example_b={add_prestige=@reward}

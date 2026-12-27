@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eu4-modmerge"
-version = "0.1.0"
-description = "Unify Europa Universalis IV mods that do not conflict into a single mod"
+version = "0.2.0"
+description = "EU4-first source-preserving definition-priority mod merger"
 requires-python = ">=3.15"
 dependencies = []
 
 [project.scripts]
-eu4merge = "eu4merge.cli:main"
+eu4merge = "paradoxmodmerger.cli:main"
+paradoxmodmerger = "paradoxmodmerger.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

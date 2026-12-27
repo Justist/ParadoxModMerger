@@ -1,0 +1,6 @@
+namespace=demo
+country_event={id=demo.1 title="A_shared" option={name=OK}}
+namespace=demo
+country_event={id=demo.2 title="A_cross" option={name=OK}}
+namespace=demo
+country_event={id=demo.4 title="A_unique" option={name=OK}}
